@@ -1,0 +1,959 @@
+name: Android private QSB UI test
+'on':
+  workflow_dispatch:
+    inputs:
+      query:
+        description: Test phrase for your own app
+        required: true
+        type: string
+      domain:
+        description: Exact allowed hostname; no scheme or path
+        required: true
+        default: qasrshirinbusiness.ir
+        type: string
+      expected_page_text:
+        description: Optional exact text unique to the destination page
+        required: false
+        default: ''
+        type: string
+      mode:
+        description: Record actions, replay coordinates, replay adaptively by UI elements, or run the selector test
+        required: true
+        type: choice
+        options:
+        - record
+        - replay
+        - adaptive
+        - selector
+        default: record
+permissions:
+  contents: read
+jobs:
+  install-and-launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Install UI test dependency
+      run: python -m pip install 'uiautomator2>=3.1,<4'
+    - name: Set up Android SDK
+      uses: android-actions/setup-android@v4
+      with:
+        packages: platform-tools
+    - name: Find APK and detect launcher activity
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        APK_PATH="apktest.apk"
+        if [ ! -f "$APK_PATH" ]; then
+          echo "Could not find apktest.apk in the repository root."
+          exit 1
+        fi
+
+        SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+        APKANALYZER="$(command -v apkanalyzer || true)"
+        if [ -z "$APKANALYZER" ]; then
+          APKANALYZER="$(find "$SDK_ROOT/cmdline-tools" -type f -name apkanalyzer 2>/dev/null | sort -V | tail -n 1 || true)"
+        fi
+        if [ -z "$APKANALYZER" ]; then
+          echo "Could not find apkanalyzer."
+          exit 1
+        fi
+
+        "$APKANALYZER" manifest print "$APK_PATH" > "$RUNNER_TEMP/apk-manifest.xml"
+
+        python3 - "$RUNNER_TEMP/apk-manifest.xml" "$GITHUB_ENV" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        manifest_path, github_env = sys.argv[1:]
+        root = ET.parse(manifest_path).getroot()
+        package = root.get("package")
+        android = "{http://schemas.android.com/apk/res/android}"
+        if not package:
+            raise SystemExit("APK manifest has no package ID.")
+        application = root.find("application")
+        if application is None:
+            raise SystemExit("APK manifest has no application element.")
+
+        def full_name(name):
+            if name.startswith("."):
+                return package + name
+            if "." not in name:
+                return package + "." + name
+            return name
+
+        activities = []
+        launchers = []
+        for item in list(application):
+            if item.tag not in ("activity", "activity-alias"):
+                continue
+            name = item.get(android + "name")
+            if not name:
+                continue
+            component_name = full_name(name)
+            activities.append(component_name)
+            for intent_filter in item.findall("intent-filter"):
+                actions = {node.get(android + "name") for node in intent_filter.findall("action")}
+                categories = {node.get(android + "name") for node in intent_filter.findall("category")}
+                if "android.intent.action.MAIN" in actions and categories.intersection({
+                    "android.intent.category.LAUNCHER",
+                    "android.intent.category.LEANBACK_LAUNCHER",
+                }):
+                    launchers.append(component_name)
+
+        if not launchers:
+            raise SystemExit("No MAIN/LAUNCHER activity found. Activities: " + ", ".join(activities))
+        component = package + "/" + launchers[0]
+        if any(c in package + component for c in "\r\n"):
+            raise SystemExit("Invalid package or activity name.")
+        with open(github_env, "a", encoding="utf-8") as output:
+            output.write("APP_PACKAGE=" + package + "\n")
+            output.write("APP_COMPONENT=" + component + "\n")
+        print("APK package and launcher activity detected.")
+        PY
+    - name: Enable emulator acceleration
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+    - name: Write UI test script
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/qsb_ui.py" <<'QSB_PY'
+        import json
+        import os
+        import re
+        import sys
+        import time
+        import unicodedata
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+        from urllib.parse import urlsplit
+
+        TERMS = "I agree to the Terms and Conditions"
+        HINT = "Search word and URL"
+        TITLE = "سامانه تجارت بین‌المللی QSB"
+
+        class UIError(RuntimeError):
+            pass
+
+        def norm(value):
+            value = unicodedata.normalize("NFKC", value or "")
+            value = value.translate(str.maketrans({"ي": "ی", "ك": "ک", "\u200c": " ", "\u200e": "", "\u200f": ""}))
+            return " ".join(value.split()).casefold()
+
+        def text(node):
+            return " ".join(node.get(k, "") for k in ("text", "content-desc", "hint"))
+
+        def labels(node, target):
+            return any(norm(node.get(k)) == norm(target) for k in ("text", "content-desc", "hint"))
+
+        def enabled(node):
+            return node.get("enabled", "true") == "true" and node.get("visible-to-user", "true") != "false"
+
+        def bounds(node):
+            match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+            if not match:
+                raise UIError("Control has no usable bounds; refusing guessed coordinates.")
+            x1, y1, x2, y2 = map(int, match.groups())
+            if x2 <= x1 or y2 <= y1:
+                raise UIError("Control is not visible.")
+            return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+        def domain_config(value):
+            value = value.strip().lower()
+            if not value or any(c.isspace() for c in value):
+                raise UIError("Use a bare host such as qasrshirinbusiness.ir, without scheme or path.")
+            try:
+                value = value.encode("idna").decode("ascii")
+            except UnicodeError as exc:
+                raise UIError("Invalid domain.") from exc
+            if len(value) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in value.split(".")) or "." not in value:
+                raise UIError("Invalid domain.")
+            return value
+
+        def has_host(value, domain):
+            # For a full URL check the parsed hostname, not a hostname in its query/path.
+            urls = re.findall(r"https?://[^\s<>\"']+", value, flags=re.I)
+            if urls:
+                return any((urlsplit(u).hostname or "").lower() == domain for u in urls)
+            pattern = r"(?<![a-zA-Z0-9_.@/=?&%-])" + re.escape(domain) + r"(?![a-zA-Z0-9_.-])"
+            return bool(re.search(pattern, value, flags=re.I))
+
+        def search_node(root):
+            edits = [n for n in root.iter("node") if enabled(n) and n.get("class", "").endswith("EditText")]
+            exact = [n for n in edits if labels(n, HINT)]
+            if len(exact) == 1:
+                return exact[0]
+            if len(exact) > 1:
+                raise UIError("More than one matching search field.")
+            # A separate hint label is allowed only in a small, unambiguous form container.
+            parents = {c: p for p in root.iter() for c in p}
+            for hint in root.iter("node"):
+                if not labels(hint, HINT):
+                    continue
+                parent = parents.get(hint)
+                if parent is not None:
+                    children = list(parent.iter("node"))
+                    candidates = [n for n in children if any(n is e for e in edits)]
+                    if len(children) <= 12 and len(candidates) == 1:
+                        return candidates[0]
+            return None
+
+        def agreement_node(root):
+            terms = [n for n in root.iter("node") if labels(n, TERMS) and enabled(n)]
+            if len(terms) != 1:
+                raise UIError("Expected exactly one Terms control.")
+            term = terms[0]
+            if term.get("checkable") == "true":
+                return term
+            parents = {c: p for p in root.iter() for c in p}
+            parent = parents.get(term)
+            for _ in range(2):
+                if parent is None:
+                    break
+                candidates = [n for n in parent.iter("node") if enabled(n) and n.get("checkable") == "true"]
+                if len(candidates) == 1:
+                    return candidates[0]
+                if len(candidates) > 1:
+                    raise UIError("Terms checkbox is ambiguous.")
+                parent = parents.get(parent)
+            raise UIError("Terms text found, but its checkbox is not exposed to accessibility.")
+
+        def result_node(root, domain):
+            candidates = [n for n in root.iter("node") if enabled(n) and any(
+                norm(n.get(k)) in (norm(TITLE), norm("سامانه تجارت"))
+                for k in ("text", "content-desc")
+            )]
+            parents = {c: p for p in root.iter() for c in p}
+            matches = []
+            for title in candidates:
+                card = title
+                # Never climb into a result list or an entire screen to associate a domain.
+                for _ in range(4):
+                    if card is None or card.tag != "node":
+                        break
+                    cls = card.get("class", "")
+                    if any(name in cls for name in ("RecyclerView", "ListView", "ScrollView", "WebView")):
+                        break
+                    nodes = list(card.iter("node"))
+                    if len(nodes) > 24:
+                        break
+                    nested_titles = [n for n in candidates if any(n is e for e in nodes)]
+                    if len(nested_titles) > 1:
+                        break
+                    if has_host(" ".join(text(n) for n in nodes), domain):
+                        target = title
+                        while target is not card and target.get("clickable") != "true":
+                            target = parents[target]
+                        matches.append(target)
+                        break
+                    card = parents.get(card)
+            unique = list({id(n): n for n in matches}.values())
+            if len(unique) > 1:
+                raise UIError("More than one matching QSB result; refusing an arbitrary click.")
+            return unique[0] if unique else None
+
+        def wait_for(device, selector, seconds=35):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                root = ET.fromstring(device.dump_hierarchy())
+                node = selector(root)
+                if node is not None:
+                    return node
+                time.sleep(1)
+            raise UIError("Timed out waiting for an unambiguous UI control.")
+
+        def capture_stage(device, stage, report):
+            """Save a synchronized screenshot and UIAutomator hierarchy for a real UI state."""
+            root = Path("qa-artifacts")
+            screenshots = root / "screenshots"
+            hierarchy = root / "hierarchy"
+            screenshots.mkdir(parents=True, exist_ok=True)
+            hierarchy.mkdir(parents=True, exist_ok=True)
+
+            xml_path = hierarchy / (stage + ".xml")
+            png_path = screenshots / (stage + ".png")
+            xml_data = device.dump_hierarchy()
+            if not xml_data or "<hierarchy" not in xml_data:
+                raise UIError("UIAutomator returned an empty or invalid hierarchy at stage: " + stage)
+            xml_path.write_text(xml_data, encoding="utf-8")
+
+            screenshot_result = device.screenshot(str(png_path))
+            if not png_path.is_file() or png_path.stat().st_size == 0:
+                raise UIError("Screenshot capture failed at stage: " + stage)
+
+            try:
+                info = device.info or {}
+            except Exception:
+                info = {}
+            report.setdefault("captures", {})[stage] = {
+                "screenshot": str(png_path),
+                "hierarchy": str(xml_path),
+                "screen_width": info.get("displayWidth"),
+                "screen_height": info.get("displayHeight"),
+                "rotation": info.get("displayRotation"),
+            }
+
+        def run(device, query, domain, report):
+            def initial(root):
+                if any(labels(n, TERMS) for n in root.iter("node")):
+                    return root
+                if search_node(root) is not None:
+                    return root
+                return None
+
+            root = wait_for(device, initial)
+            if any(labels(n, TERMS) for n in root.iter("node")):
+                capture_stage(device, "onboarding", report)
+                checkbox = agreement_node(root)
+                if checkbox.get("checked") != "true":
+                    device.click(*bounds(checkbox))
+                wait_for(device, lambda r: next((n for n in r.iter("node")
+                    if n.get("checkable") == "true" and n.get("checked") == "true"
+                    and bounds(n) == bounds(checkbox)), None), seconds=10)
+                def start_button(r):
+                    nodes = [n for n in r.iter("node") if labels(n, "Start") and enabled(n)]
+                    if len(nodes) > 1:
+                        raise UIError("More than one Start button.")
+                    return nodes[0] if nodes else None
+                start = wait_for(device, start_button)
+                device.click(*bounds(start))
+                report["onboarding"] = "accepted"
+            else:
+                report["onboarding"] = "not_shown"
+
+            field = wait_for(device, search_node)
+            capture_stage(device, "home", report)
+            device.click(*bounds(field))
+            capture_stage(device, "search_input_focused", report)
+            device.send_keys(query, clear=True)
+            time.sleep(0.8)
+            capture_stage(device, "suggestion_panel", report)
+            root = ET.fromstring(device.dump_hierarchy())
+            if not any(n.get("class", "").endswith("EditText") and norm(n.get("text")) == norm(query) for n in root.iter("node")):
+                raise UIError("Cannot verify that the search field contains the supplied query.")
+            device.press("enter")
+            report["search"] = "submitted"
+            result = wait_for(device, lambda r: result_node(r, domain), seconds=45)
+            capture_stage(device, "search_results", report)
+            # Coordinates are read from the current matching control, never hard-coded.
+            before = device.dump_hierarchy()
+            device.click(*bounds(result))
+            report["result_click"] = "performed_after_visible_title_and_domain_match"
+            marker = os.environ.get("QA_EXPECTED_TEXT", "").strip()
+            report["destination_verified"] = False
+            if not marker:
+                report["status"] = "actions_completed_navigation_unverified"
+                return
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                current = device.dump_hierarchy()
+                r = ET.fromstring(current)
+                if current != before and result_node(r, domain) is None and any(labels(n, marker) for n in r.iter("node")):
+                    report["destination_verified"] = True
+                    report["status"] = "passed_expected_page_marker"
+                    return
+                time.sleep(1)
+            raise UIError("Click performed, but the expected destination-page marker was not verified.")
+
+        def main():
+            report = {"status": "failed", "scope": "single_UI_run_without_proxy", "destination_verified": False,
+                  "diagnostics": "Screenshots and UIAutomator XML are captured from actual emulator states."}
+            path = Path("qa-artifacts")
+            path.mkdir(exist_ok=True)
+            device = None
+            code = 1
+            try:
+                query = os.environ.get("QA_QUERY", "").strip()
+                if not query or len(query) > 500 or any(ord(c) < 32 for c in query):
+                    raise UIError("Query must contain 1-500 characters without control characters.")
+                domain = domain_config(os.environ.get("QA_DOMAIN", ""))
+                import uiautomator2 as u2
+                device = u2.connect()
+                run(device, query, domain, report)
+                code = 0
+            except UIError as exc:
+                report["error"] = str(exc)
+            except Exception as exc:
+                # Avoid dumping arbitrary exception messages that may contain input/secrets.
+                report["error"] = "Automation error: " + type(exc).__name__
+            finally:
+                package = os.environ.get("APP_PACKAGE", "")
+                if device is not None and package:
+                    try:
+                        device.app_stop(package)
+                        report["app_stopped"] = True
+                    except Exception:
+                        report["app_stopped"] = False
+                (path / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(json.dumps(report, ensure_ascii=False))
+            return code
+
+        if __name__ == "__main__":
+            sys.exit(main())
+
+        QSB_PY
+    - name: Write remote calibration controller
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/qsb_remote_recorder.py" <<'QSB_REMOTE_PY'
+        import base64
+        import json
+        import os
+        import re
+        import struct
+        import subprocess
+        import threading
+        import time
+        import xml.etree.ElementTree as ET
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+
+        ROOT = Path('qa-artifacts')
+        SHOTS = ROOT / 'screenshots'
+        HIER = ROOT / 'hierarchy'
+        ROOT.mkdir(exist_ok=True)
+        SHOTS.mkdir(exist_ok=True)
+        HIER.mkdir(exist_ok=True)
+        USER = os.environ.get('RECORDER_USER', 'qsb')
+        PASSWORD = os.environ.get('RECORDER_PASSWORD', '')
+        QUERY = os.environ.get('QA_QUERY', '')
+        PORT = int(os.environ.get('RECORDER_PORT', '8765'))
+        DONE = Path('/tmp/qsb-recorder-done')
+        ACTIONS = []
+        LOCK = threading.Lock()
+        FINISHED = threading.Event()
+        DEVICE = None
+
+
+        def adb(*args, timeout=20):
+            return subprocess.run(['adb', *map(str, args)], check=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=timeout).stdout
+
+
+        def screen_bytes():
+            data = adb('exec-out', 'screencap', '-p')
+            if len(data) < 24 or data[:8] != b'\x89PNG\r\n\x1a\n':
+                raise RuntimeError('Emulator did not return a valid PNG screenshot')
+            return data
+
+
+        def dimensions(png):
+            return struct.unpack('>II', png[16:24])
+
+
+        def save_screen(name):
+            data = screen_bytes()
+            (SHOTS / name).write_bytes(data)
+            return dimensions(data)
+
+
+        def save_hierarchy(name):
+            try:
+                xml = DEVICE.dump_hierarchy()
+                if xml and '<hierarchy' in xml:
+                    (HIER / name).write_text(xml, encoding='utf-8')
+            except Exception:
+                pass
+
+
+        def selector_at(xml_data, x, y):
+            """Build a conservative accessibility fingerprint for the node under a recorded tap."""
+            try:
+                root = ET.fromstring(xml_data)
+            except ET.ParseError:
+                return None
+            matches = []
+            for node in root.iter('node'):
+                if node.get('enabled', 'true') != 'true' or node.get('visible-to-user', 'true') == 'false':
+                    continue
+                match = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node.get('bounds', ''))
+                if not match:
+                    continue
+                left, top, right, bottom = map(int, match.groups())
+                if left <= x < right and top <= y < bottom and right > left and bottom > top:
+                    area = (right-left) * (bottom-top)
+                    matches.append((area, node))
+            if not matches:
+                return None
+            # Prefer a semantic node; a class-only clickable container is not a safe selector.
+            semantic = [item for item in matches if any(item[1].get(key, '').strip()
+                        for key in ('resource-id', 'text', 'content-desc', 'hint'))]
+            if not semantic:
+                return None
+            clickable = [item for item in semantic if item[1].get('clickable') == 'true']
+            pool = clickable or semantic
+            pool.sort(key=lambda item: item[0])
+            node = pool[0][1]
+            fingerprint = {
+                'resource_id': node.get('resource-id', '').strip(),
+                'text': node.get('text', '').strip(),
+                'content_desc': node.get('content-desc', '').strip(),
+                'hint': node.get('hint', '').strip(),
+                'class': node.get('class', '').strip(),
+            }
+            if not any(fingerprint[k] for k in ('resource_id', 'text', 'content_desc', 'hint')):
+                return None
+            return fingerprint
+
+
+        def find_selector(xml_data, fingerprint):
+            root = ET.fromstring(xml_data)
+            keys = ('resource_id', 'text', 'content_desc', 'hint', 'class')
+            attrs = {'resource_id': 'resource-id', 'text': 'text', 'content_desc': 'content-desc', 'hint': 'hint', 'class': 'class'}
+            candidates = []
+            for node in root.iter('node'):
+                if node.get('enabled', 'true') != 'true' or node.get('visible-to-user', 'true') == 'false':
+                    continue
+                if all(not fingerprint.get(k) or node.get(attrs[k], '').strip() == fingerprint[k] for k in keys):
+                    # At least one stable semantic field must match; class is only a qualifier.
+                    if any(fingerprint.get(k) for k in keys[:-1]):
+                        candidates.append(node)
+            if len(candidates) != 1:
+                raise RuntimeError('Adaptive selector matched %d elements; refusing an arbitrary tap.' % len(candidates))
+            node = candidates[0]
+            match = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node.get('bounds', ''))
+            if not match:
+                raise RuntimeError('Adaptive target has no valid current bounds.')
+            left, top, right, bottom = map(int, match.groups())
+            if right <= left or bottom <= top:
+                raise RuntimeError('Adaptive target is not visible.')
+            return ((left + right) // 2, (top + bottom) // 2)
+
+
+        def write_report(status, extra=None):
+            report = {'status': status, 'mode': os.environ.get('QA_MODE', 'record'),
+                      'recorded_actions': len(ACTIONS), 'scope': 'private_emulator_ui_calibration'}
+            if extra:
+                report.update(extra)
+            (ROOT / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+        def save_calibration(complete=True):
+            if not ACTIONS:
+                raise RuntimeError('No UI actions were recorded.')
+            first = screen_bytes()
+            width, height = dimensions(first)
+            (SHOTS / 'final.png').write_bytes(first)
+            save_hierarchy('final.xml')
+            data = {'format_version': 1, 'device': {'width': width, 'height': height},
+                    'actions': ACTIONS, 'complete': bool(complete),
+                    'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+            (ROOT / 'ui-calibration.json').write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+        HTML = r'''<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>QSB UI Calibration</title>
+        <style>body{font:16px system-ui;background:#101a27;color:#fff;margin:0;padding:14px}h2{font-size:19px}p{color:#c8d3df;font-size:13px}.screen{width:100%;height:auto;display:block;touch-action:none;background:#000;border:1px solid #536273;border-radius:8px}.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button,input{font:16px system-ui;padding:11px;border-radius:8px;border:1px solid #64748b}button{background:#d5b66b;color:#101a27;font-weight:700}input{min-width:0;flex:1;background:#fff;color:#111}.status{font-size:13px;color:#a8d5b2;min-height:20px}</style>
+        <h2>QSB — Remote UI Calibration</h2><p>Tap or swipe directly on the emulator screen. Use “Send test query” after focusing the app's search field. Do not enter passwords, OTPs, or private information. Actions are saved as a calibration artifact.</p>
+        <img id="screen" class="screen" src="/screen.png" alt="Android emulator screen">
+        <div class="controls"><input id="query" autocomplete="off" aria-label="Test query"><button id="send">Send test query</button></div>
+        <div class="controls"><button data-key="enter">Enter</button><button data-key="back">Back</button><button id="refresh">Refresh</button><button id="finish">Finish & save</button></div><div id="status" class="status">Connecting to emulator…</div>
+        <script>
+        const img=document.getElementById('screen'), status=document.getElementById('status');
+        document.getElementById('query').value=__QUERY__;
+        async function post(data){const r=await fetch('/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');status.textContent=j.message||'Action recorded';refresh();}
+        function refresh(){img.src='/screen.png?t='+Date.now();}
+        let start=null;
+        img.addEventListener('pointerdown',e=>{const b=img.getBoundingClientRect();start={x:Math.round((e.clientX-b.left)*img.naturalWidth/b.width),y:Math.round((e.clientY-b.top)*img.naturalHeight/b.height),t:Date.now()};img.setPointerCapture(e.pointerId);});
+        img.addEventListener('pointerup',async e=>{if(!start)return;const b=img.getBoundingClientRect(),end={x:Math.round((e.clientX-b.left)*img.naturalWidth/b.width),y:Math.round((e.clientY-b.top)*img.naturalHeight/b.height)};try{if(Math.hypot(end.x-start.x,end.y-start.y)<18)await post({type:'tap',x:start.x,y:start.y});else await post({type:'swipe',x1:start.x,y1:start.y,x2:end.x,y2:end.y,duration:Math.min(1800,Math.max(250,Date.now()-start.t))});}catch(err){status.textContent=err.message;}start=null;});
+        document.getElementById('send').onclick=async()=>{try{await post({type:'text',value:document.getElementById('query').value});}catch(e){status.textContent=e.message;}};
+        document.querySelectorAll('[data-key]').forEach(b=>b.onclick=async()=>{try{await post({type:'key',key:b.dataset.key});}catch(e){status.textContent=e.message;}});
+        document.getElementById('refresh').onclick=refresh;
+        document.getElementById('finish').onclick=async()=>{if(!confirm('Finish calibration and save the recorded actions?'))return;try{const r=await fetch('/finish',{method:'POST'});const j=await r.json();status.textContent=j.message;document.getElementById('finish').disabled=true;}catch(e){status.textContent=e.message;}};
+        setInterval(refresh,900);refresh();
+        </script></html>'''.replace('__QUERY__', json.dumps(QUERY, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026'))
+
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def authorized(self):
+                expected = 'Basic ' + base64.b64encode((USER + ':' + PASSWORD).encode()).decode()
+                if self.headers.get('Authorization', '') != expected:
+                    self.send_response(401)
+                    self.send_header('WWW-Authenticate', 'Basic realm="QSB private calibration", charset="UTF-8"')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return False
+                return True
+
+            def send_bytes(self, code, content_type, data):
+                self.send_response(code)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if not self.authorized():
+                    return
+                if self.path.split('?', 1)[0] == '/':
+                    self.send_bytes(200, 'text/html; charset=utf-8', HTML.encode('utf-8'))
+                elif self.path.split('?', 1)[0] == '/screen.png':
+                    try:
+                        self.send_bytes(200, 'image/png', screen_bytes())
+                    except Exception:
+                        self.send_bytes(503, 'text/plain; charset=utf-8', b'Screen temporarily unavailable')
+                else:
+                    self.send_bytes(404, 'text/plain', b'Not found')
+
+            def do_POST(self):
+                if not self.authorized():
+                    return
+                origin = self.headers.get('Origin')
+                host = self.headers.get('Host', '')
+                if origin and re.sub(r'^https?://', '', origin).rstrip('/') != host:
+                    self.send_bytes(403, 'application/json', b'{"error":"Origin rejected"}')
+                    return
+                route = self.path.split('?', 1)[0]
+                if route == '/finish':
+                    try:
+                        save_calibration(True)
+                        write_report('calibration_recorded', {'calibration_file': 'qa-artifacts/ui-calibration.json'})
+                        self.send_bytes(200, 'application/json', b'{"message":"Calibration saved. You can close this page."}')
+                        FINISHED.set()
+                    except Exception as exc:
+                        self.send_bytes(500, 'application/json', json.dumps({'error': type(exc).__name__}).encode())
+                    return
+                if route != '/action':
+                    self.send_bytes(404, 'application/json', b'{"error":"Not found"}')
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if length < 2 or length > 4096:
+                        raise ValueError('Invalid request size')
+                    data = json.loads(self.rfile.read(length))
+                    kind = data.get('type')
+                    width, height = dimensions(screen_bytes())
+                    if kind == 'tap':
+                        x, y = int(data['x']), int(data['y'])
+                        if not (0 <= x < width and 0 <= y < height): raise ValueError('Tap outside screen')
+                        before_xml = DEVICE.dump_hierarchy()
+                        fingerprint = selector_at(before_xml, x, y)
+                        adb('shell', 'input', 'tap', x, y)
+                        action = {'type': 'tap', 'x': x, 'y': y, 'selector': fingerprint}
+                    elif kind == 'swipe':
+                        coords = [int(data[k]) for k in ('x1', 'y1', 'x2', 'y2')]
+                        x1, y1, x2, y2 = coords
+                        if not all(0 <= v < (width if i % 2 == 0 else height) for i, v in enumerate(coords)):
+                            raise ValueError('Swipe outside screen')
+                        duration = max(100, min(2000, int(data.get('duration', 450))))
+                        adb('shell', 'input', 'swipe', x1, y1, x2, y2, duration)
+                        action = {'type': 'swipe', 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'duration': duration}
+                    elif kind == 'text':
+                        value = str(data.get('value', ''))
+                        if not value or len(value) > 500 or any(ord(c) < 32 for c in value): raise ValueError('Text must be 1-500 printable characters')
+                        DEVICE.send_keys(value)
+                        action = {'type': 'text', 'value': '{{query}}'}
+                    elif kind == 'key':
+                        key = data.get('key')
+                        keycode = {'enter': '66', 'back': '4'}.get(key)
+                        if not keycode: raise ValueError('Unsupported key')
+                        adb('shell', 'input', 'keyevent', keycode)
+                        action = {'type': 'key', 'key': key}
+                    else:
+                        raise ValueError('Unsupported action')
+                    time.sleep(0.35)
+                    with LOCK:
+                        action['delay_after_ms'] = 900
+                        ACTIONS.append(action)
+                        idx = len(ACTIONS)
+                    try:
+                        save_screen('step_%04d.png' % idx)
+                        save_hierarchy('step_%04d.xml' % idx)
+                    except Exception:
+                        pass
+                    self.send_bytes(200, 'application/json', json.dumps({'message': 'Recorded step %d' % idx}).encode())
+                except Exception as exc:
+                    self.send_bytes(400, 'application/json', json.dumps({'error': str(exc)[:180]}).encode())
+
+
+        def replay(adaptive=False):
+            calibration = Path('ui-calibration.json')
+            if not calibration.is_file():
+                raise SystemExit('ui-calibration.json is missing from the repository root. Add the downloaded calibration artifact first.')
+            data = json.loads(calibration.read_text(encoding='utf-8'))
+            if data.get('format_version') != 1 or data.get('complete') is not True or not isinstance(data.get('actions'), list):
+                raise SystemExit('Calibration file is incomplete or has an unsupported format.')
+            if not data['actions']:
+                raise SystemExit('Calibration contains no actions.')
+            png = screen_bytes()
+            actual = dimensions(png)
+            expected = data.get('device', {})
+            if not adaptive and actual != (expected.get('width'), expected.get('height')):
+                raise SystemExit('Emulator resolution differs from calibration. Use adaptive mode or re-record.')
+            save_screen('replay_start.png')
+            save_hierarchy('replay_start.xml')
+            completed = 0
+            for index, action in enumerate(data['actions'], 1):
+                kind = action.get('type')
+                if kind == 'tap':
+                    if adaptive:
+                        fingerprint = action.get('selector')
+                        if not isinstance(fingerprint, dict):
+                            raise RuntimeError('Step %d has no accessibility fingerprint. Re-record this step; adaptive mode will not guess coordinates.' % index)
+                        current_xml = DEVICE.dump_hierarchy()
+                        x, y = find_selector(current_xml, fingerprint)
+                        adb('shell', 'input', 'tap', x, y)
+                    else:
+                        adb('shell', 'input', 'tap', int(action['x']), int(action['y']))
+                elif kind == 'swipe':
+                    # Swipes remain proportional to the current display; semantic swipe targets are not exposed by Android UIAutomator.
+                    if adaptive:
+                        sx, sy = actual
+                        ex, ey = expected.get('width'), expected.get('height')
+                        if not ex or not ey:
+                            raise RuntimeError('Calibration has no valid display dimensions for swipe scaling.')
+                        coords = [
+                            round(int(action['x1']) * sx / ex), round(int(action['y1']) * sy / ey),
+                            round(int(action['x2']) * sx / ex), round(int(action['y2']) * sy / ey),
+                        ]
+                        coords[0] = max(0, min(sx - 1, coords[0])); coords[2] = max(0, min(sx - 1, coords[2]))
+                        coords[1] = max(0, min(sy - 1, coords[1])); coords[3] = max(0, min(sy - 1, coords[3]))
+                        adb('shell', 'input', 'swipe', *coords, int(action.get('duration', 450)))
+                    else:
+                        adb('shell', 'input', 'swipe', int(action['x1']), int(action['y1']), int(action['x2']), int(action['y2']), int(action.get('duration', 450)))
+                elif kind == 'text':
+                    if action.get('value') != '{{query}}': raise SystemExit('Unknown text placeholder in calibration.')
+                    DEVICE.send_keys(QUERY)
+                elif kind == 'key':
+                    code = {'enter': '66', 'back': '4'}.get(action.get('key'))
+                    if not code: raise SystemExit('Unsupported key in calibration.')
+                    adb('shell', 'input', 'keyevent', code)
+                else:
+                    raise SystemExit('Unsupported recorded action at step %d.' % index)
+                time.sleep(max(0, min(5000, int(action.get('delay_after_ms', 600)))) / 1000)
+                completed += 1
+                try:
+                    save_screen('replay_%04d.png' % index)
+                    save_hierarchy('replay_%04d.xml' % index)
+                except Exception:
+                    pass
+            write_report('adaptive_replay_completed' if adaptive else 'replay_completed', {
+                'replayed_actions': completed,
+                'adaptive_taps': adaptive,
+                'swipes_scaled_to_current_display': adaptive,
+                'destination_verified': False,
+                'note': 'Actions replayed. Destination verification requires an expected page marker.'
+            })
+
+        if __name__ == '__main__':
+            if not QUERY or len(QUERY) > 500 or any(ord(c) < 32 for c in QUERY):
+                raise SystemExit('Query must contain 1-500 printable characters.')
+            import uiautomator2 as u2
+            DEVICE = u2.connect()
+            if os.environ.get('QA_MODE') in ('replay', 'adaptive'):
+                try:
+                    replay(adaptive=os.environ.get('QA_MODE') == 'adaptive')
+                except Exception as exc:
+                    write_report('adaptive_replay_failed' if os.environ.get('QA_MODE') == 'adaptive' else 'replay_failed', {'error': str(exc)[:250]})
+                    raise
+            elif os.environ.get('QA_MODE') == 'record':
+                initial = save_screen('initial.png')
+                save_hierarchy('initial.xml')
+                write_report('recording_ready', {'screen_width': initial[0], 'screen_height': initial[1]})
+                server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+                server.timeout = 1
+                def serve():
+                    while not FINISHED.is_set(): server.handle_request()
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                deadline = time.monotonic() + 720
+                while not FINISHED.is_set() and time.monotonic() < deadline:
+                    time.sleep(1)
+                if not FINISHED.is_set():
+                    write_report('recording_timeout', {'error': 'No Finish action received within 12 minutes.'})
+                    server.server_close()
+                    raise SystemExit('Calibration timed out. No complete calibration was saved.')
+                server.server_close()
+            else:
+                raise SystemExit('QA_MODE must be record or replay.')
+        QSB_REMOTE_PY
+    - name: Prepare emulator execution script
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/qsb-emulator-run.sh" <<'QSB_SH'
+        # android-emulator-runner executes this block with /bin/sh.
+        set -eu
+
+        CYCLE_NUMBER=0
+        send_telegram() {
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo 'TELEGRAM_STATUS: SKIPPED (missing GitHub Secrets)'
+            return 0
+          fi
+
+          # Retry transient network/Telegram errors; never print the bot URL or token.
+          if RESPONSE="$(curl -sS --connect-timeout 10 --max-time 25 \
+            --retry 2 --retry-delay 3 --retry-max-time 75 \
+            -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" 2>/dev/null)"; then
+            if python -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("ok") is True else 1)' "$RESPONSE" 2>/dev/null; then
+              echo 'TELEGRAM_STATUS: SENT'
+            else
+              echo 'TELEGRAM_STATUS: FAILED (Telegram API rejected the request or returned invalid JSON)'
+            fi
+          else
+            CURL_EXIT=$?
+            echo "TELEGRAM_STATUS: FAILED (curl exit ${CURL_EXIT}; network/API did not respond)"
+          fi
+          return 0
+        }
+
+        while true; do
+          CYCLE_NUMBER=$((CYCLE_NUMBER + 1))
+          CYCLE_START="$(date +%s)"
+          CYCLE_STARTED_AT="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          CYCLE_STATE="$RUNNER_TEMP/qsb-cycle-state"
+          printf 'install=NOT_RUN\nlaunch=NOT_RUN\ncalibration=NOT_RUN\n' > "$CYCLE_STATE"
+          rm -f qa-artifacts/report.json
+          echo "========== QSB CALIBRATION CYCLE $CYCLE_NUMBER START =========="
+
+          if (
+            set -e
+            adb install -r apktest.apk
+            printf 'install=OK\n' >> "$CYCLE_STATE"
+            adb shell am start -W -n "$APP_COMPONENT"
+            printf 'launch=OK\n' >> "$CYCLE_STATE"
+
+            case "$QA_MODE" in
+              selector)
+                python "$RUNNER_TEMP/qsb_ui.py"
+                ;;
+              replay|adaptive)
+                python "$RUNNER_TEMP/qsb_remote_recorder.py"
+                ;;
+              record)
+                RECORDER_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+                export RECORDER_PASSWORD
+                python "$RUNNER_TEMP/qsb_remote_recorder.py" > "$RUNNER_TEMP/qsb-recorder.log" 2>&1 &
+                RECORDER_PID=$!
+                TUNNEL_PID=""
+                cleanup() {
+                  kill "$RECORDER_PID" 2>/dev/null || true
+                  if [ -n "$TUNNEL_PID" ]; then
+                    kill "$TUNNEL_PID" 2>/dev/null || true
+                  fi
+                }
+                trap cleanup EXIT HUP INT TERM
+
+                curl -fsSL --retry 3 --retry-delay 2 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
+                chmod 700 "$RUNNER_TEMP/cloudflared"
+                "$RUNNER_TEMP/cloudflared" tunnel --url http://127.0.0.1:8765 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+                TUNNEL_PID=$!
+                TUNNEL_URL=""
+                attempt=0
+                while [ "$attempt" -lt 90 ]; do
+                  attempt=$((attempt + 1))
+                  TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | head -n 1 || true)"
+                  HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/ || true)"
+                  if [ -n "$TUNNEL_URL" ] && [ "$HTTP_CODE" = "401" ]; then
+                    break
+                  fi
+                  sleep 2
+                done
+                if [ -z "$TUNNEL_URL" ]; then
+                  echo 'Could not establish the temporary remote-control tunnel.'
+                  cat "$RUNNER_TEMP/cloudflared.log" || true
+                  cat "$RUNNER_TEMP/qsb-recorder.log" || true
+                  exit 1
+                fi
+                echo '=================================================='
+                echo 'QSB REMOTE CALIBRATION IS READY'
+                echo "Open this temporary link on your Android phone: $TUNNEL_URL"
+                echo 'Login: qsb'
+                echo "Password: $RECORDER_PASSWORD"
+                echo 'Tap and swipe the emulator screen, then press Finish & save.'
+                echo 'Do not enter passwords, OTPs, or private information.'
+                echo 'The link expires when this Actions run ends.'
+                echo '=================================================='
+                wait "$RECORDER_PID"
+                cleanup
+                trap - EXIT HUP INT TERM
+                cat "$RUNNER_TEMP/qsb-recorder.log" || true
+                ;;
+              *)
+                echo "Unsupported QA_MODE: $QA_MODE"
+                exit 2
+                ;;
+            esac
+            printf 'calibration=OK\n' >> "$CYCLE_STATE"
+          ); then
+            CYCLE_RESULT='SUCCESS'
+            echo 'CYCLE_STATUS: SUCCESS'
+          else
+            CYCLE_RESULT='FAILED'
+            echo 'CYCLE_STATUS: FAILED'
+          fi
+
+          CYCLE_END="$(date +%s)"
+          CYCLE_FINISHED_AT="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          ELAPSED=$((CYCLE_END - CYCLE_START))
+          INSTALL_STATUS="$(sed -n 's/^install=//p' "$CYCLE_STATE" | tail -n 1)"
+          LAUNCH_STATUS="$(sed -n 's/^launch=//p' "$CYCLE_STATE" | tail -n 1)"
+          CALIBRATION_STATUS="$(sed -n 's/^calibration=//p' "$CYCLE_STATE" | tail -n 1)"
+          REPORT_STATUS='not_created'
+          ACTION_COUNT='unknown'
+          if [ -f qa-artifacts/report.json ]; then
+            REPORT_VALUES="$(python -c 'import json; d=json.load(open("qa-artifacts/report.json", encoding="utf-8")); print(d.get("status", "unknown")); print(d.get("replayed_actions", d.get("recorded_actions", "unknown")))' 2>/dev/null || true)"
+            if [ -n "$REPORT_VALUES" ]; then
+              REPORT_STATUS="$(printf '%s\n' "$REPORT_VALUES" | sed -n '1p')"
+              ACTION_COUNT="$(printf '%s\n' "$REPORT_VALUES" | sed -n '2p')"
+            fi
+          fi
+          MESSAGE="$(printf 'QSB Android QA | Cycle #%s\nResult: %s\nMode: %s\nInstall: %s\nApp launch: %s\nCalibration: %s\nReport: %s\nActions: %s\nDuration: %ss\nStarted: %s\nFinished: %s' \
+            "$CYCLE_NUMBER" "$CYCLE_RESULT" "$QA_MODE" "${INSTALL_STATUS:-NOT_RUN}" \
+            "${LAUNCH_STATUS:-NOT_RUN}" "${CALIBRATION_STATUS:-NOT_RUN}" "$REPORT_STATUS" \
+            "$ACTION_COUNT" "$ELAPSED" "$CYCLE_STARTED_AT" "$CYCLE_FINISHED_AT")"
+          send_telegram
+          REMAINING=$((300 - ELAPSED))
+          if [ "$REMAINING" -gt 0 ]; then
+            echo "Next cycle starts in $REMAINING seconds."
+            sleep "$REMAINING"
+          else
+            echo 'Cycle exceeded five minutes; starting the next cycle now.'
+          fi
+        done
+        QSB_SH
+        chmod 700 "$RUNNER_TEMP/qsb-emulator-run.sh"
+    - name: Install launch and run one UI test
+      uses: ReactiveCircus/android-emulator-runner@v2
+      with:
+        api-level: 30
+        target: default
+        arch: x86_64
+        profile: pixel_2
+        disable-animations: true
+        script: bash "$RUNNER_TEMP/qsb-emulator-run.sh"
+      env:
+        QA_QUERY: ${{ inputs.query }}
+        QA_DOMAIN: ${{ inputs.domain }}
+        QA_EXPECTED_TEXT: ${{ inputs.expected_page_text }}
+        QA_MODE: ${{ inputs.mode }}
+        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    - name: Upload UI diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: qsb-ui-report
+        path: qa-artifacts/
+        if-no-files-found: warn
+        retention-days: 3
+concurrency:
+  group: qsb-private-ui-${{ github.ref }}
+  cancel-in-progress: false
