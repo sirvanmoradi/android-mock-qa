@@ -1,0 +1,152 @@
+{
+  "format_version": 1,
+  "device": {
+    "width": 1080,
+    "height": 1920
+  },
+  "actions": [
+    {
+      "type": "tap",
+      "x": 0,
+      "y": 0,
+      "selector": {
+        "resource_id": "com.android.systemui:id/status_bar_container",
+        "text": "",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.FrameLayout"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 0,
+      "y": 0,
+      "selector": {
+        "resource_id": "com.android.systemui:id/status_bar_container",
+        "text": "",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.FrameLayout"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "swipe",
+      "x1": 922,
+      "y1": 1181,
+      "x2": 0,
+      "y2": 0,
+      "duration": 250,
+      "delay_after_ms": 900
+    },
+    {
+      "type": "swipe",
+      "x1": 768,
+      "y1": 1852,
+      "x2": 822,
+      "y2": 1403,
+      "duration": 250,
+      "delay_after_ms": 900
+    },
+    {
+      "type": "swipe",
+      "x1": 1061,
+      "y1": 11,
+      "x2": 1052,
+      "y2": 73,
+      "duration": 471,
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 105,
+      "y": 995,
+      "selector": {
+        "resource_id": "net.onecook.browser:id/terms",
+        "text": "I agree to the Terms and Conditions.",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.CheckBox"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 933,
+      "y": 1194,
+      "selector": {
+        "resource_id": "net.onecook.browser:id/start",
+        "text": "Start",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.TextView"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 507,
+      "y": 130,
+      "selector": {
+        "resource_id": "net.onecook.browser:id/searchInput",
+        "text": "Search word or URL",
+        "content_desc": "",
+        "hint": "Search word or URL",
+        "class": "android.widget.EditText"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "text",
+      "value": "{{query}}",
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 825,
+      "y": 254,
+      "selector": {
+        "resource_id": "net.onecook.browser:id/funText",
+        "text": "قصرشیرین بیزینس",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.TextView"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "key",
+      "key": "enter",
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 536,
+      "y": 786,
+      "selector": {
+        "resource_id": "net.onecook.browser:id/content",
+        "text": "",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.FrameLayout"
+      },
+      "delay_after_ms": 900
+    },
+    {
+      "type": "tap",
+      "x": 0,
+      "y": 0,
+      "selector": {
+        "resource_id": "com.android.systemui:id/status_bar_container",
+        "text": "",
+        "content_desc": "",
+        "hint": "",
+        "class": "android.widget.FrameLayout"
+      },
+      "delay_after_ms": 900
+    }
+  ],
+  "complete": true,
+  "created_utc": "2026-11-23T16:30:03Z"
+}
